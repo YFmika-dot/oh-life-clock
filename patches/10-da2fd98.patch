@@ -1,0 +1,297 @@
+From da2fd98dd1729397585085bed8ffd3a26edeb4fd Mon Sep 17 00:00:00 2001
+From: YFmika-dot <326112643+YFmika-dot@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 02:29:35 +0800
+Subject: [PATCH] fix: commit local encounters to the canonical world clock
+
+---
+ src/Game/AI/gameplay.js                  | 34 ++++++++++++++-
+ src/Game/AI/gameplayLazy.js              |  2 +
+ src/Game/GameUI/DivineEncounterPanel.jsx |  9 +++-
+ src/runtime/divineEncounter.js           | 12 +++---
+ src/runtime/encounterTime.js             | 55 ++++++++++++++++++++++++
+ src/runtime/encounterTime.test.js        | 38 ++++++++++++++++
+ 6 files changed, 141 insertions(+), 9 deletions(-)
+ create mode 100644 src/runtime/encounterTime.js
+ create mode 100644 src/runtime/encounterTime.test.js
+
+diff --git a/src/Game/AI/gameplay.js b/src/Game/AI/gameplay.js
+index 7765503..971426e 100644
+--- a/src/Game/AI/gameplay.js
++++ b/src/Game/AI/gameplay.js
+@@ -1,3 +1,4 @@
++import {encounterActionWorld,advanceEncounterMicroWorld,encounterEndGame,encounterNeedsFullTurn} from "../../runtime/encounterTime.js";
+ /*! Open Historia — portions (briefing dossiers + timeout/fallback hardening) © 2026 Nicholas Krol, AGPL-3.0-or-later (see LICENSE). */
+ import { nextTask } from "../../runtime/nextTask.js";
+ import { callAI, geminiDeclaresTaskFunction, providerSupportsBatch, restoreAIBatch, retrieveAIBatch, sendDiplomaticMessageOnceOff, submitAIBatch } from "./main.jsx";
+@@ -9556,7 +9557,7 @@ const applySimulationResult = async ({
+   let nextGame = normalizeGameData({
+     ...baseGame,
+     gameDate: normalizeString(result.stopDate) || baseGame.gameDate,
+-    ...(isDivinePlayer(baseGame)?livingClock(baseGame,result.stopDate,result.requestedDays):{}),
++    ...(isDivinePlayer(baseGame)?livingClock(baseGame,result.encounterAction?null:result.stopDate,result.requestedDays):{}),
+     round: (baseGame.round || 1) + 1,
+     scriptedEventState: normalizeScriptedEventState(result.scriptedEventState ?? baseGame.scriptedEventState),
+   });
+@@ -10646,6 +10647,7 @@ const applySimulationResult = async ({
+ 
+   // Permanent compact Stats history: snapshots only the numeric sheets that
+   // already exist, so it adds no AI work when tracking is off or not due.
++  if(result.encounterAction)nextWorld=encounterActionWorld(nextWorld,baseGame,nextGame,result.encounterAction);
+   if(isDivinePlayer(nextGame)){
+     const discovery=advanceIslandDiscovery(nextWorld,baseGame,nextGame);nextWorld=discovery.world;
+     const newIds=[];const known=new Set(nextEvents.map(e=>e.id));
+@@ -17146,6 +17148,7 @@ const runJumpSegments = async ({ context, onEvents, onProgress, signal, state })
+           // What failed for the player, on a retry from a turn held on it
+           // (playerTurnFailures.js): the whole skip again, or only those events.
+           normalizeString(context.retryDirective),
++          context.encounterAction ? "[LOCAL ACTION ALREADY RESOLVED, PRIVATE NARRATOR CONTEXT] "+JSON.stringify({location:context.encounterAction.context.location,elapsedMinutes:context.encounterAction.minutes,input:context.encounterAction.input,narrative:context.encounterAction.payload.narrative})+"\nSimulate the independent world during this exact elapsed time. The local action is already resolved; do not repeat, alter, or publicly reveal it except through plausible evidence." : "",
+           context.amend ? buildPlayerEventRetryDirective(context.amend.failures, { originDate, targetDate }) : "",
+           buildSegmentInstruction({
+           mode,
+@@ -18302,6 +18305,7 @@ const finishTimelineJump = async ({ context, signal, state }) => {
+     // How long a skip was asked for: what the front engine runs for where the
+     // scenario's calendar is not one the game can count days on.
+     requestedDays: context.safeDays,
++    encounterAction:context.encounterAction||null,
+     // Whether the answer was written knowing how the period's land war went
+     // (frontApply.js forecastTurnFronts): its orders are then for the period after.
+     frontsForetold: Boolean(context.variables?.frontsForecast),
+@@ -18347,6 +18351,7 @@ const finishTimelineJump = async ({ context, signal, state }) => {
+   // `requests` the skip's budget, for the little the apply may still ask.
+   applyArgs.projects = { bundle, signal, review, requests: state.requests, checks };
+   applyArgs.phases = state.phases;
++  if(context.encounterAction)applyArgs.reveal="shown";
+   // Held with the turn, so a retry of the board gets the curator's and the
+   // breadth repair's answers back rather than asking for them again.
+   applyArgs.replay = createTurnReplay();
+@@ -18389,7 +18394,30 @@ const finishTimelineJump = async ({ context, signal, state }) => {
+   }
+ };
+ 
+-export const simulateTimelineJump = async ({ days, mode = "jump", onEvents, onProgress, signal, retryDirective = "" } = {}) => {
++export const commitEncounterAction = async (action) => {
++  if(isSimulationBusy())throw Error("请先完成当前世界推演");
++  const campaignId=activeCampaignId(),bundle=await readGameStateBundle({force:true});
++  if(!isDivinePlayer(bundle.game))throw Error("当前存档身份已改变");
++  const end=encounterEndGame(bundle.game,action.minutes);
++  encounterActionWorld(bundle.world,bundle.game,end,action);
++  if(encounterNeedsFullTurn(bundle.game,action.minutes))return simulateTimelineJump({days:action.minutes/1440,encounterAction:action});
++  beginSimulation();
++  try{
++    const baseColors=await readJson(JSON_URLS.colors,{defaultValue:{},force:true});
++    await captureRollbackSnapshot({campaignId,round:bundle.game.round,fromDate:bundle.game.gameDate,toDate:end.gameDate,game:bundle.game,world:bundle.world,events:bundle.events,actions:bundle.actions,chat:bundle.chats,colors:baseColors});
++    assertCampaignUnchanged(campaignId,activeCampaignId());
++    const committed=await mutateCanonicalTurnState(current=>{
++      if(current.game.round!==bundle.game.round||gameMinute(current.game)!==gameMinute(bundle.game))throw Error("世界时间已改变");
++      const r=advanceEncounterMicroWorld(current.world,current.game,end,action);
++      const ids=new Set(current.events.map(e=>e.id));
++      return {world:r.world,game:r.game,events:[...current.events,...r.events.filter(e=>!ids.has(e.id))]};
++    },{expectedGameId:campaignId});
++    if(typeof window!=="undefined")window.dispatchEvent(new Event("oh:turn-complete"));
++    return committed;
++  }finally{endSimulation()}
++};
++
++export const simulateTimelineJump = async ({ days, mode = "jump", onEvents, onProgress, signal, retryDirective = "", encounterAction = null } = {}) => {
+   // Starting a fresh turn abandons any jump still held on a failed segment. Its
+   // state was captured against a world snapshot this one is about to re-read, so
+   // applying it later would write a turn built on stale ground.
+@@ -18410,6 +18438,7 @@ export const simulateTimelineJump = async ({ days, mode = "jump", onEvents, onPr
+   // Fractional days are allowed so sub-day skips (e.g. 6h = 0.25) work; the game
+   // date only advances in whole days, so a sub-day skip keeps the same date.
+   const safeDays = Math.max(0, Number(days) || 0);
++  if(encounterAction){if(!isDivinePlayer(bundle.game))throw Error("当前存档身份已改变");encounterActionWorld(bundle.world,bundle.game,encounterEndGame(bundle.game,encounterAction.minutes),encounterAction);if(safeDays!==encounterAction.minutes/1440)throw Error("行动时长不一致");}
+   if (safeDays <= 0) {
+     throw new Error("Choose a time-skip amount greater than zero.");
+   }
+@@ -18521,6 +18550,7 @@ export const simulateTimelineJump = async ({ days, mode = "jump", onEvents, onPr
+     stopOnPlayerFailures: getMapSetting(MAP_SETTING_KEYS.stopOnPlayerFailures),
+     // A whole skip run again from that notice: what failed the first time.
+     retryDirective: normalizeString(retryDirective),
++    encounterAction,
+   };
+   const jumpState = {
+     generatedSoFar: [],
+diff --git a/src/Game/AI/gameplayLazy.js b/src/Game/AI/gameplayLazy.js
+index abb7f1f..f6f8665 100644
+--- a/src/Game/AI/gameplayLazy.js
++++ b/src/Game/AI/gameplayLazy.js
+@@ -126,3 +126,5 @@ export const warRoomTransportWays = async (...args) => (await gameplay()).warRoo
+ // (where the sea is, whose the ground). Read from the map, with no request made
+ // and nothing written.
+ export const warRoomChart = async (...args) => (await gameplay()).warRoomChart(...args);
++
++export const commitEncounterAction = async (...args) => (await gameplay()).commitEncounterAction(...args);
+diff --git a/src/Game/GameUI/DivineEncounterPanel.jsx b/src/Game/GameUI/DivineEncounterPanel.jsx
+index e95efd7..3070e20 100644
+--- a/src/Game/GameUI/DivineEncounterPanel.jsx
++++ b/src/Game/GameUI/DivineEncounterPanel.jsx
+@@ -1,3 +1,5 @@
++import {encounterMinutes} from "../../runtime/encounterTime.js";
++import {commitEncounterAction} from "../AI/gameplayLazy.js";
+ import React,{useState,useRef,useEffect} from "react";
+ import {useRuntimeState} from "../../runtime/useRuntimeState.js";
+ import {readWorldState,readGameData,mutateWorldState} from "../../runtime/gameState.js";
+@@ -47,7 +49,10 @@ export default function DivineEncounterPanel({map,onClose}){
+    }
+    const latest=await readGameData({force:true});
+    if(gid!==getLibraryState().activeGameId||latest.round!==game.round||gameMinute(latest)!==gameMinute(game)||isSimulationBusy())throw Error("世界已改变，请重新观察");
+-   await mutateWorldState(x=>{
++   if(kind==="action"){
++    const minutes=encounterMinutes(input,mode,payload);
++    await commitEncounterAction({context:ctx,input:input.trim(),payload,minutes});
++   }else await mutateWorldState(x=>{
+     if(avatarKey(x.divineExecution?.avatar)!==old)throw Error("化身位置已改变");
+     return kind==="observe"?applyEncounter(x,game,ctx,payload):applyInteraction(x,game,ctx,input.trim(),payload);
+    });
+@@ -68,7 +73,7 @@ export default function DivineEncounterPanel({map,onClose}){
+  {mode==="talk"&&<select style={field} value={target} onChange={e=>setTarget(e.target.value)}><option value="">选择人物</option>{scene.people.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select>}
+  <textarea style={field} rows={3} value={input} onChange={e=>setInput(e.target.value)} placeholder={mode==="talk"?"你对这个人说什么？":"描述你此刻的动作或行为"}/>
+  <button style={btn} disabled={busy||!input.trim()||mode==="talk"&&!target} onClick={()=>run("action")}>执行{mode==="talk"?"交谈":"行动"}</button></>}
+- {scene.history.length>0&&<><strong>现场经历</strong>{scene.history.slice(-10).map((h,i)=><div key={i} style={{borderTop:"1px solid #41475a",paddingTop:7}}><small>你：{h.input}</small><p style={{whiteSpace:"pre-wrap",lineHeight:1.6}}>{h.narrative}</p></div>)}</>}
++ {scene.history.length>0&&<><strong>现场经历</strong>{scene.history.slice(-10).map((h,i)=><div key={i} style={{borderTop:"1px solid #41475a",paddingTop:7}}><small>你：{h.input}{h.elapsedMinutes!=null?" · 耗时 "+h.elapsedMinutes+" 分钟":""}</small><p style={{whiteSpace:"pre-wrap",lineHeight:1.6}}>{h.narrative}</p></div>)}</>}
+  </>}
+  </section>;
+ }
+diff --git a/src/runtime/divineEncounter.js b/src/runtime/divineEncounter.js
+index 3cc99a4..47a155c 100644
+--- a/src/runtime/divineEncounter.js
++++ b/src/runtime/divineEncounter.js
+@@ -66,8 +66,9 @@ export function interactionContext(w,g,targetId,mode){
+  if(mode==="talk"&&!targetId)throw Error("请选择交谈对象");
+  return {siteId:s.id,minute:s.minute,round:s.round,arrival:s.arrival,location:s.locality,environment:s.environment,people:s.people.map(p=>{const a=getActor(w,p.id);return {...p,profile:a?.profile,personhood:a?.personhood,memories:a?.memories.slice(-8),conversation:a?.conversation.slice(-8),knowledge:a?actorKnowledge(w,a,g.gameDate).slice(-6):[]}}),history:s.history.slice(-6),revision:s.revision, targetId,mode};
+ }
+-export const INTERACTION_RULES=`模拟当前现场的自然互动。每个人仅使用自己能感知、听到和实际知道的信息，依性格、语言习惯、生活目标及环境独立行动。玩家输入是唯一主动行为；禁止替玩家增加动作、话语、想法或感受。交谈模式中输入是对指定对象说的话，其他人仅在距离、音量、视线合理时注意。行动模式中按玩家描述产生可观察结果；持久造物、法律与大规模神迹由神谕执行器负责，此处只模拟现场互动。私人心理和档案留在角色侧，正文第二人称限知。人物可以拒绝、离开、求助、质疑、好奇、保持原有活动。返回纯JSON {"narrative":"玩家可感知的现场回应，不代写玩家","reactions":[{"id":"现场已有ID","observed":"此人实际获得的感官证据或听到的话","reply":"此人实际说出口的话，若未说则空","activity":"可见的新活动","leaves":false,"salience":3}]}。仅返回实际反应者，所有ID必须来自现场。每个人最多一项。若无人，reactions为空。不要自动授予对玩家身份或能力的全知。 `;
+-export function applyInteraction(w,g,context,input,payload){
++export const INTERACTION_RULES=`模拟当前现场的自然互动。每个人仅使用自己能感知、听到和实际知道的信息，依性格、语言习惯、生活目标及环境独立行动。玩家输入是唯一主动行为；禁止替玩家增加动作、话语、想法或感受。交谈模式中输入是对指定对象说的话，其他人仅在距离、音量、视线合理时注意。行动模式中按玩家描述产生可观察结果；持久造物、法律与大规模神迹由神谕执行器负责，此处只模拟现场互动。私人心理和档案留在角色侧，正文第二人称限知。人物可以拒绝、离开、求助、质疑、好奇、保持原有活动。根据实际行动估计耗时（分钟），包括交谈、等待和移动。玩家指定的时长优先。更新行动结束后的可见环境。返回纯JSON {"elapsedMinutes":1,"environment":"行动结束后的可见环境","narrative":"玩家可感知的现场回应，不代写玩家","reactions":[{"id":"现场已有ID","observed":"此人实际获得的感官证据或听到的话","reply":"此人实际说出口的话，若未说则空","activity":"可见的新活动","leaves":false,"salience":3}]}。仅返回实际反应者，所有ID必须来自现场。每个人最多一项。若无人，reactions为空。不要自动授予对玩家身份或能力的全知。 `;
++export function applyInteraction(w,g,context,input,payload,endGame=g){
++ const endMinute=gameMinute(endGame);
+  const s=currentEncounter(w,g);if(!s?.current||s.id!==context.siteId||s.arrival!==context.arrival||s.minute!==context.minute||s.round!==context.round||s.revision!==context.revision)throw Error("现场已改变，请重新观察");
+  if(!str(input)||!str(payload?.narrative)||!Array.isArray(payload.reactions)||payload.reactions.length>s.people.length)throw Error("互动结果无效");
+  const present=new Set(s.people.map(p=>p.id)),seen=new Set();let next=w;
+@@ -75,13 +76,14 @@ export function applyInteraction(w,g,context,input,payload){
+  for(const r of payload.reactions){
+   const a=getActor(next,r.id);if(!a||a.status!=="active")throw Error("人物已经离开");
+   const direct=context.mode==="talk"&&r.id===context.targetId;
+-  if(direct&&str(r.reply))next=appendActorConversation(next,a.id,g.gameDate,input,str(r.reply,1800));
++  if(direct&&str(r.reply))next=appendActorConversation(next,a.id,endGame.gameDate,input,str(r.reply,1800));
+   const latest=getActor(next,a.id),observed=str(r.observed,800);
+-  next=upsertSocietyActor(next,compressActor({...latest,importance:Math.max(latest.importance,direct?1:0),lastSeenRound:g.round,activity:str(r.activity)||latest.activity,memories:[...latest.memories,...(observed?[{date:g.gameDate,minute:s.minute,kind:"encounter",text:"现场所见所闻："+observed,salience:Math.max(1,Math.min(10,Number(r.salience)||3)),credibility:1}]:[])]},s.minute));
++  next=upsertSocietyActor(next,compressActor({...latest,importance:Math.max(latest.importance,direct?1:0),lastSeenRound:endGame.round,lastLifeRound:endGame.round,activity:str(r.activity)||latest.activity,memories:[...latest.memories,...(observed?[{date:endGame.gameDate,minute:endMinute,kind:"encounter",text:"现场所见所闻："+observed,salience:Math.max(1,Math.min(10,Number(r.salience)||3)),credibility:1}]:[])]},endMinute));
+  }
+  const reactions=payload.reactions.map(r=>({id:r.id,name:s.people.find(p=>p.id===r.id)?.name,observed:str(r.observed,800),reply:str(r.reply,1800),activity:str(r.activity),leaves:r.leaves===true}));
+  const people=s.people.filter(p=>!reactions.some(r=>r.id===p.id&&r.leaves)).map(p=>{const r=reactions.find(x=>x.id===p.id);return r?{...p,activity:r.activity||p.activity,noticed:r.observed||p.noticed}:p});
+- return updateSite(next,{...s,revision:(s.revision||0)+1,people,history:[...s.history,{minute:s.minute,mode:context.mode,targetId:context.targetId,input:str(input,3000),narrative:str(payload.narrative,5000),reactions}].slice(-40)});
++ for(const p of people){const a=getActor(next,p.id);if(a&&a.lastSeenRound!==endGame.round)next=upsertSocietyActor(next,{...a,lastSeenRound:endGame.round});}
++ return updateSite(next,{...s,minute:endMinute,round:endGame.round,environment:str(payload.environment,4000)||s.environment,revision:(s.revision||0)+1,people,history:[...s.history,{startMinute:s.minute,minute:endMinute,elapsedMinutes:endMinute-s.minute,mode:context.mode,targetId:context.targetId,input:str(input,3000),narrative:str(payload.narrative,5000),reactions}].slice(-40)});
+ }
+ export function encounterPrompt(w,g){
+  const a=w.divineExecution?.avatar,s=currentEncounter(w,g);
+diff --git a/src/runtime/encounterTime.js b/src/runtime/encounterTime.js
+new file mode 100644
+index 0000000..5a2b3bd
+--- /dev/null
++++ b/src/runtime/encounterTime.js
+@@ -0,0 +1,55 @@
++import {gameMinute,livingClock,advanceLivingWorld} from "./livingWorld.js";
++import {advanceIslandDiscovery} from "./divineDiscovery.js";
++import {advanceDivineExecution} from "./divineExecution.js";
++import {advanceDivineSociety} from "./divineSociety.js";
++import {applyInteraction,currentEncounter} from "./divineEncounter.js";
++const units={"秒":1/60,"分钟":1,"分":1,"小时":60,"钟头":60,"天":1440,"日":1440};
++export function explicitEncounterMinutes(input){
++ const text=String(input||"").trim();
++ // Only explicit action durations, never a number mentioned in conversation.
++ const matches=[...text.matchAll(/(\d+(?:\.\d+)?)\s*(小时|钟头|分钟|秒|天|日|分)(?!钟)/g)];
++ if(matches.length&&/(?:逛|走|等待|等候|待|休息|睡|看|观察|坐|聊|交谈|跑|飞|停留|工作|持续|经过|度过|活动)/.test(text)){
++  return Math.max(1,Math.round(matches.reduce((n,m)=>n+Number(m[1])*units[m[2]],0)));
++ }
++ if(/(?:等|待|逛|休息|走|聊).{0,4}半个?小时/.test(text))return 30;
++ return null;
++}
++export function encounterMinutes(input,mode,payload){
++ const explicit=mode==="action"?explicitEncounterMinutes(input):null;
++ const n=explicit??payload?.elapsedMinutes;
++ if(!Number.isFinite(n)||n<0||n>43200)throw Error("现场行动需要合理的耗时（最多30天）");
++ return Math.max(1,Math.ceil(n));
++}
++export function encounterEndGame(g,minutes){
++ return {...g,...livingClock(g,null,minutes/1440),round:(g.round||1)+1};
++}
++export function encounterNeedsFullTurn(g,minutes){
++ const end=encounterEndGame(g,minutes);
++ return minutes>=60||end.gameDate!==g.gameDate;
++}
++export function encounterActionWorld(w,g,end,action){
++ if(gameMinute(end)-gameMinute(g)!==action.minutes)throw Error("现场行动耗时与世界时钟不一致");
++ return applyInteraction(w,g,action.context,action.input,action.payload,end);
++}
++export function advanceEncounterMicroWorld(w,g,end,action){
++ const updated=encounterActionWorld(w,g,end,action);
++ return advanceEncounterClock(updated,g,end,action.input);
++}
++export function advanceEncounterClock(w,g,end,summary){
++ const d=advanceIslandDiscovery(w,g,end);
++ let next=advanceDivineSociety(d.world,end.gameDate);
++ next=advanceDivineExecution(next,end.gameDate);
++ next=advanceLivingWorld(next,end);
++ const eventIds=d.events.map(e=>e.id);
++ next={...next,lastJumpTargetDate:end.gameDate,simulationHistory:[{mode:"encounter",source:"ai",round:end.round,date:end.gameDate,fromDate:g.gameDate,toDate:end.gameDate,fromMinute:g.minuteOfDay||0,toMinute:end.minuteOfDay,elapsedMinutes:gameMinute(end)-gameMinute(g),summary:String(summary||"现场行动"),eventIds,plannedActions:[],rawResponse:""},...(next.simulationHistory||[])].slice(0,12)};
++ return {world:next,events:d.events,game:end};
++}
++export function repairLegacyEncounter(w,g,minutes){
++ const s=currentEncounter(w,g),last=s?.history.at(-1);
++ if(!s?.current||!last||last.elapsedMinutes!=null||last.minute!==gameMinute(g)||explicitEncounterMinutes(last.input)!==minutes)throw Error("历史现场行动已变化");
++ const end=encounterEndGame(g,minutes),endMinute=gameMinute(end);
++ const site={...s,minute:endMinute,round:end.round,revision:(s.revision||0)+1,history:[...s.history.slice(0,-1),{...last,startMinute:last.minute,minute:endMinute,elapsedMinutes:minutes}]};
++ delete site.current;
++ const next={...w,divineExecution:{...w.divineExecution,encounters:{sites:w.divineExecution.encounters.sites.map(x=>x.id===site.id?site:x)}}};
++ return advanceEncounterClock(next,g,end,"补记现场已发生的行动："+last.input);
++}
+diff --git a/src/runtime/encounterTime.test.js b/src/runtime/encounterTime.test.js
+new file mode 100644
+index 0000000..6654365
+--- /dev/null
++++ b/src/runtime/encounterTime.test.js
+@@ -0,0 +1,38 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import {setDivineIdentity} from "./divineWorld.js";
++import {applyDivinePlan} from "./divineExecution.js";
++import {encounterContext,applyEncounter,currentEncounter,interactionContext,applyInteraction} from "./divineEncounter.js";
++import {explicitEncounterMinutes,encounterMinutes,encounterEndGame,encounterNeedsFullTurn,advanceEncounterMicroWorld,encounterActionWorld,repairLegacyEncounter} from "./encounterTime.js";
++import {gameMinute} from "./livingWorld.js";
++const g={gameDate:"2016-01-01",minuteOfDay:540,round:5};
++function fixture(game=g){
++ let w=applyDivinePlan({...setDivineIdentity({}),livingWorld:{enabled:true}}, {visibility:"secret",operations:[{op:"avatar.move",location:"New York",coordinates:{lat:40.74,lng:-73.98},fact:"arrival"}]},{date:game.gameDate,round:game.round,minuteOfDay:game.minuteOfDay},"move");
++ return applyEncounter(w,game,encounterContext(w,game),{environment:"street",people:[]});
++}
++test("explicit action duration wins and speech content remains speech",()=>{
++ assert.equal(explicitEncounterMinutes("随便乱逛2小时"),120);
++ assert.equal(explicitEncounterMinutes("休息1小时30分钟"),90);
++ assert.equal(encounterMinutes("随便乱逛2小时","action",{elapsedMinutes:1}),120);
++ assert.equal(encounterMinutes("等我2小时","talk",{elapsedMinutes:1}),1);
++ assert.equal(encounterMinutes("挥手","action",{elapsedMinutes:.2}),1);
++ assert.throws(()=>encounterMinutes("walk","action",{}));
++});
++test("micro turn atomically advances clock and scene, can continue, rejects replay",()=>{
++ const w=fixture(),end=encounterEndGame(g,3),action={context:interactionContext(w,g,"","action"),input:"观察街道",payload:{narrative:"street quiet",elapsedMinutes:3,environment:"sunny",reactions:[]},minutes:3};
++ const r=advanceEncounterMicroWorld(w,g,end,action);assert.equal(r.game.minuteOfDay,543);assert.equal(r.game.round,6);
++ const s=currentEncounter(r.world,r.game);assert.equal(s.current,true);assert.equal(s.environment,"sunny");assert.equal(s.history[0].elapsedMinutes,3);
++ assert.equal(r.world.livingWorld.lastTick,gameMinute(end));assert.equal(r.world.simulationHistory[0].elapsedMinutes,3);
++ assert.throws(()=>advanceEncounterMicroWorld(r.world,end,encounterEndGame(end,3),action));
++ assert.equal(currentEncounter(w,g).history.length,0);
++});
++test("long action stage uses exact end clock and midnight rollover",()=>{
++ const start={...g,minuteOfDay:1380},w=fixture(start),end=encounterEndGame(start,120);
++ assert.equal(end.gameDate,"2016-01-02");assert.equal(end.minuteOfDay,60);assert.equal(encounterNeedsFullTurn(start,120),true);assert.equal(encounterNeedsFullTurn(start,2),false);assert.equal(encounterNeedsFullTurn({...start,minuteOfDay:1439},2),true);
++ const action={context:interactionContext(w,start,"","action"),input:"等待2小时",payload:{narrative:"night",elapsedMinutes:120,environment:"night",reactions:[]},minutes:120};
++ const next=encounterActionWorld(w,start,end,action);assert.equal(currentEncounter(next,end).current,true);assert.equal(currentEncounter(next,end).history[0].minute,gameMinute(end));
++});
++test("old action repair is one-shot and retains its response",()=>{
++ let w=fixture();const s=currentEncounter(w,g);s.history.push({minute:s.minute,input:"随便乱逛2小时",narrative:"arrived at 11",reactions:[]});delete s.current;w={...w,divineExecution:{...w.divineExecution,encounters:{sites:[s]}}};
++ const r=repairLegacyEncounter(w,g,120);assert.equal(r.game.minuteOfDay,660);assert.equal(currentEncounter(r.world,r.game).history[0].narrative,"arrived at 11");assert.throws(()=>repairLegacyEncounter(r.world,r.game,120));
++});
+-- 
+2.53.0.windows.1
+
